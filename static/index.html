@@ -55,8 +55,8 @@
       position: fixed;
       bottom: 120px;
       right: 30px;
-      width: 420px;
-      max-height: 75vh;
+      width: 480px;
+      max-height: 70vh;
       background: #ffffff;
       border-radius: 20px;
       box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
@@ -232,7 +232,7 @@
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
-    async function sendMessage() {
+    async function sendMessage_stream() {
       const text = chatInput.value.trim();
       if (!text || isSending) return;
 
@@ -243,31 +243,89 @@
       isSending = true;
       chatSendBtn.disabled = true;
 
-      // thinking placeholder
-      const thinkingRow = document.createElement("div");
-      thinkingRow.className = "message-row bot";
-      const thinkingBubble = document.createElement("div");
-      thinkingBubble.className = "message-bubble";
-      thinkingBubble.textContent = "🤖 جاري التفكير...";
-      thinkingRow.appendChild(thinkingBubble);
-      chatMessages.appendChild(thinkingRow);
+      // Create bot bubble
+      const row = document.createElement("div");
+      row.className = "message-row bot";
+
+      const bubble = document.createElement("div");
+      bubble.className = "message-bubble";
+      row.appendChild(bubble);
+
+      chatMessages.appendChild(row);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
 
       try {
-        const res = await fetch("/chat", {
+        const res = await fetch("/chat-stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: text }),
         });
 
-        const data = await res.json();
-        thinkingBubble.textContent = data.response || "لا توجد إجابة.";
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+
+          bubble.innerHTML = marked.parse(buffer);
+          chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
       } catch (err) {
-        thinkingBubble.textContent = "خطأ في الاتصال بالخادم.";
+        bubble.textContent = "❌ خطأ في الاتصال بالخادم.";
       }
 
       isSending = false;
       chatSendBtn.disabled = false;
     }
+
+    async function sendMessage() {
+  const text = chatInput.value.trim();
+  if (!text || isSending) return;
+
+  appendMessage("user", text);
+  chatInput.value = "";
+  chatInput.focus();
+
+  isSending = true;
+  chatSendBtn.disabled = true;
+
+  // create bot bubble (initially showing "thinking")
+  const row = document.createElement("div");
+  row.className = "message-row bot";
+
+  const bubble = document.createElement("div");
+  bubble.className = "message-bubble";
+  bubble.textContent = "🤖 جاري التفكير...";
+  row.appendChild(bubble);
+
+  chatMessages.appendChild(row);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+
+  try {
+    const res = await fetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text }),
+    });
+
+    const data = await res.json();
+
+    // display the full response at once
+    bubble.innerHTML = marked.parse(data.response || "لا توجد إجابة.");
+
+  } catch (err) {
+    bubble.textContent = "خطأ في الاتصال بالخادم.";
+  }
+
+  isSending = false;
+  chatSendBtn.disabled = false;
+}
 
     chatSendBtn.addEventListener("click", sendMessage);
 
@@ -283,5 +341,6 @@
       toggleChat(true);
     };
   </script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </body>
 </html>
