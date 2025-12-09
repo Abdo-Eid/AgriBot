@@ -1,0 +1,12 @@
+# Vector search
+faiss-cpu==1.13.1
+
+fastapi==0.124.0
+uvicorn[standard]==0.38.0
+openai==2.9.0
+
+# Embeddings model
+sentence-transformers
+
+# For static files, pydantic v1/v2 compatibility
+pydantic

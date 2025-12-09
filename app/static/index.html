@@ -232,58 +232,6 @@
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
-    async function sendMessage_stream() {
-      const text = chatInput.value.trim();
-      if (!text || isSending) return;
-
-      appendMessage("user", text);
-      chatInput.value = "";
-      chatInput.focus();
-
-      isSending = true;
-      chatSendBtn.disabled = true;
-
-      // Create bot bubble
-      const row = document.createElement("div");
-      row.className = "message-row bot";
-
-      const bubble = document.createElement("div");
-      bubble.className = "message-bubble";
-      row.appendChild(bubble);
-
-      chatMessages.appendChild(row);
-      chatMessages.scrollTop = chatMessages.scrollHeight;
-
-      try {
-        const res = await fetch("/chat-stream", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text }),
-        });
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-
-        let buffer = "";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-
-          bubble.innerHTML = marked.parse(buffer);
-          chatMessages.scrollTop = chatMessages.scrollHeight;
-        }
-
-      } catch (err) {
-        bubble.textContent = "❌ خطأ في الاتصال بالخادم.";
-      }
-
-      isSending = false;
-      chatSendBtn.disabled = false;
-    }
-
     async function sendMessage() {
   const text = chatInput.value.trim();
   if (!text || isSending) return;
