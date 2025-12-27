@@ -203,6 +203,18 @@
   </div>
 
   <script>
+    function generateSessionId() {
+  // Modern secure random UUID
+  if (crypto.randomUUID) return crypto.randomUUID();
+
+  // fallback (older browsers)
+  return "sess-" + Math.random().toString(36).slice(2) + "-" + Date.now();
+}
+
+// ✅ new ID on every page load
+const SESSION_ID = generateSessionId();
+console.log("New session:", SESSION_ID);
+
     const chatToggle = document.getElementById("chatToggle");
     const chatContainer = document.getElementById("chatContainer");
     const chatMessages = document.getElementById("chatMessages");
@@ -259,7 +271,7 @@
     const res = await fetch("/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text }),
+      body: JSON.stringify({ session_id: SESSION_ID, message: text }),
     });
 
     const data = await res.json();

@@ -11,7 +11,7 @@ import logging
 import json
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
+# from sentence_transformers import SentenceTransformer
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -47,7 +47,8 @@ async def lifespan(app: FastAPI):
     logger.info(f"✅ Loaded {len(products_metadata)} products")
 
     logger.info("🔄 Loading embedding model...")
-    embedder = SentenceTransformer("ibm-granite/granite-embedding-107m-multilingual")
+    # embedder = SentenceTransformer("ibm-granite/granite-embedding-107m-multilingual")
+    embedder = "ibm/granite-embedding:107m-multilingual-q8_0"
 
     logger.info("🚀 RAG System Ready")
     yield
@@ -57,7 +58,7 @@ async def lifespan(app: FastAPI):
 # ----------------------------------------
 # FastAPI App
 # ----------------------------------------
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, debug=True)
 
 # llama.cpp or Ollama client (currently Ollama as you requested)
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="")
@@ -81,6 +82,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 # Models
 # ----------------------------------------
 class ChatRequest(BaseModel):
+    session_id: str
     message: str
 
 class SearchRequest(BaseModel):
@@ -97,10 +99,23 @@ def serve_html():
 # ----------------------------------------
 # RAG Helper
 # ----------------------------------------
-def rag_search(query: str, k: int = 2):
-    """Embed → Search FAISS → Return product metadata + score"""
 
-    query_emb = embedder.encode([query], convert_to_numpy=True)
+def embed_text(texts: list[str]) -> np.ndarray:
+    """
+    Returns embeddings as numpy array of shape (len(texts), dim)
+    """
+    res = client.embeddings.create(
+        model=embedder,
+        input=texts
+    )
+    vectors = np.array([item.embedding for item in res.data], dtype=np.float32)
+    return vectors
+
+def rag_search(query: str, k: int = 2, min_score: float = 0.7):
+    """Embed → Search FAISS → Return product metadata + score"""
+    # check function run
+    # query_emb = embedder.encode([query], convert_to_numpy=True)
+    query_emb = embed_text([query])  # shape (1, dim)
     faiss.normalize_L2(query_emb)
 
     D, I = faiss_index.search(query_emb, k)
@@ -150,7 +165,7 @@ def build_rag_prompt(user_message: str, products: list):
         for p in products:
             context_text += (
                 f"- **الوصف**:\n{p['context']}\n"
-                f"- **الرابط**: [اضغط هنا لفتح المنتج]({p['url']})\n\n"
+                # f"- **الرابط**: [اضغط هنا لفتح المنتج]({p['url']})\n\n"
             )
 
     final_prompt = (
@@ -162,8 +177,9 @@ def build_rag_prompt(user_message: str, products: list):
 
 
 system_prompt = (
-        "أنت مساعد ذكي متخصص في مساعدة العملاء داخل متجر إلكتروني.\n"
-        "إذا لم تكن هناك منتجات ذات صلة، أجب بشكل طبيعي.\n"
+        "أنت مساعد ذكي متخصص في مساعدة العملاء داخل متجر إلكتروني. وعليك الاجابه علي اسئلتهم بشكل مرتب ووافي\n"
+        "من المحتمل ان يتم يتوفير منتجات ذات صله بالسؤال إذا لم تكن هناك منتجات ذات صلة، أجب بشكل طبيعي.\n"
+        "اذا كان المستخدم يلقي التحيه فرد عليه التحيه فقط\n"
         "إذا كانت هناك منتجات ذات صلة، قم باقتراحها بناءً على الوصف والرابط.\n\n"
     )
 
@@ -176,6 +192,8 @@ def chat_endpoint(req: ChatRequest):
 
     # Step 1 — retrieve products using RAG
     products = rag_search(user_message)
+    # filter products by score threshold if needed
+    products = [p for p in products if p["score"] >= 0.5]   
 
     # Step 2 — build RAG-enhanced prompt
     final_prompt = build_rag_prompt(user_message, products)
@@ -183,7 +201,7 @@ def chat_endpoint(req: ChatRequest):
     try:
         # Step 3 — send context + system prompt to LLM
         response = client.chat.completions.create(
-            model="gemma3:270m",
+            model="gemma3:1b",
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": final_prompt}
