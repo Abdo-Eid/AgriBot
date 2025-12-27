@@ -5,7 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pathlib import Path
 from openai import OpenAI
-
+import sqlite3
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 import logging
 import json
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------
 FAISS_INDEX_PATH = "products_index.faiss"
 METADATA_PATH = "products_metadata.jsonl"
+DB_PATH = "chat_logs.db"
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -37,6 +39,10 @@ embedder = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global faiss_index, products_metadata, embedder
+    
+    logger.info("🗃️ Initializing SQLite DB...")
+    init_db()
+    logger.info("✅ DB Ready")
 
     logger.info("🔄 Loading FAISS index...")
     faiss_index = faiss.read_index(FAISS_INDEX_PATH)
@@ -95,6 +101,92 @@ class SearchRequest(BaseModel):
 def serve_html():
     index_path = STATIC_DIR / "index.html"
     return index_path.read_text(encoding="utf-8")
+
+# ----------------------------------------
+# DB Helper
+# ----------------------------------------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS chat_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT,
+        session_id TEXT,
+        user_message TEXT,
+        retrieved_products_json TEXT,
+        filtered_products_json TEXT,
+        final_prompt TEXT,
+        ai_reply TEXT,
+        error TEXT
+    );
+    """)
+
+    conn.commit()
+    conn.close()
+
+def log_chat_to_db(
+    session_id: str,
+    user_message: str,
+    retrieved_products: list,
+    filtered_products: list,
+    final_prompt: str,
+    ai_reply: str = None,
+    error: str = None
+):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    cur.execute("""
+        INSERT INTO chat_logs (
+            created_at, session_id, user_message,
+            retrieved_products_json, filtered_products_json,
+            final_prompt, ai_reply, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        datetime.now(timezone.utc).isoformat(),
+        session_id,
+        user_message,
+        json.dumps(retrieved_products, ensure_ascii=False),
+        json.dumps(filtered_products, ensure_ascii=False),
+        final_prompt,
+        ai_reply,
+        error
+    ))
+
+    conn.commit()
+    conn.close()
+
+def get_last_messages(session_id: str, limit: int = 3):
+    """
+    Fetch last N user+assistant messages from DB for this session
+    and return them in OpenAI format.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT user_message, ai_reply
+        FROM chat_logs
+        WHERE session_id = ?
+        AND ai_reply IS NOT NULL
+        ORDER BY id DESC
+        LIMIT ?
+    """, (session_id, limit))
+
+    rows = cur.fetchall()
+    conn.close()
+
+    # rows are newest-first → reverse
+    rows.reverse()
+
+    messages = []
+    for user_msg, ai_msg in rows:
+        messages.append({"role": "user", "content": user_msg})
+        messages.append({"role": "assistant", "content": ai_msg})
+
+    return messages
 
 # ----------------------------------------
 # RAG Helper
@@ -185,34 +277,87 @@ system_prompt = (
 
 @app.post("/chat")
 def chat_endpoint(req: ChatRequest):
+    session_id = req.session_id
     user_message = req.message.strip()
 
     if not user_message:
         return {"response": "من فضلك اكتب رسالة للبدء."}
 
-    # Step 1 — retrieve products using RAG
-    products = rag_search(user_message)
-    # filter products by score threshold if needed
-    products = [p for p in products if p["score"] >= 0.5]   
+    # ✅ Load memory from DB (last 3 turns)
+    history = get_last_messages(session_id, limit=3)
 
-    # Step 2 — build RAG-enhanced prompt
-    final_prompt = build_rag_prompt(user_message, products)
+    # Step 1 — retrieve products using RAG (unfiltered)
+    retrieved_products = rag_search(user_message)
+
+    # Step 2 — filter products by score threshold
+    filtered_products = [p for p in retrieved_products if p["score"] >= 0.75]
+
+    # Step 3 — build prompt (only for current user message)
+    final_prompt = build_rag_prompt(user_message, filtered_products)
+
+    # ✅ Build full messages with history
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": final_prompt})
 
     try:
-        # Step 3 — send context + system prompt to LLM
         response = client.chat.completions.create(
             model="gemma3:1b",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": final_prompt}
-            ],
+            messages=messages,
         )
 
         ai_reply = response.choices[0].message.content
 
-        # Step 4 — return both response + relevant products
+        # ✅ log to DB
+        log_chat_to_db(
+            session_id=session_id,
+            user_message=user_message,
+            retrieved_products=retrieved_products,
+            filtered_products=filtered_products,
+            final_prompt=final_prompt,
+            ai_reply=ai_reply,
+            error=None
+        )
+
         return {"response": ai_reply}
 
     except Exception as e:
-        logger.error(f"Error communicating with Ollama: {e}")
-        return {"response": "خطأ في الاتصال بنموذج "}
+        log_chat_to_db(
+            session_id=session_id,
+            user_message=user_message,
+            retrieved_products=retrieved_products,
+            filtered_products=filtered_products,
+            final_prompt=final_prompt,
+            ai_reply=None,
+            error=str(e)
+        )
+        return {"response": "خطأ في الاتصال بنموذج"}
+
+@app.get("/logs")
+def get_logs(limit: int = 20):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT id, created_at, session_id, user_message, ai_reply, error
+        FROM chat_logs
+        ORDER BY id DESC
+        LIMIT ?
+    """, (limit,))
+
+    rows = cur.fetchall()
+    conn.close()
+
+    logs = [
+        {
+            "id": r[0],
+            "created_at": r[1],
+            "session_id": r[2],
+            "user_message": r[3],
+            "ai_reply": r[4],
+            "error": r[5],
+        }
+        for r in rows
+    ]
+
+    return {"logs": logs}

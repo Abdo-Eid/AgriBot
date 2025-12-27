@@ -4,39 +4,143 @@
 
 AgriBot is a small FastAPI application that provides a Retrieval-Augmented Generation (RAG) search + chat interface over a FAISS product index and metadata. It serves a minimal static UI (`/`) and exposes two JSON APIs:
 
--   `POST /search` — semantic search over product descriptions (returns nearest products and scores)
--   `POST /chat` — RAG-powered chat that uses retrieved products as context and forwards the prompt to a local LLM (Ollama/compatible OpenAI-like API)
+* `POST /search` — semantic search over product descriptions (returns nearest products and scores)
+* `POST /chat` — RAG-powered chat that uses retrieved products as context and forwards the prompt to a local LLM via **Ollama OpenAI-compatible API**
+
+The app uses:
+
+* **Ollama embeddings** (`ibm/granite-embedding:107m-multilingual-q8_0`)
+* **Ollama chat model** (`gemma3:1b`)
+* **SQLite logging** (`chat_logs.db`) to store every interaction (session ID, retrieved products, prompt, response, errors)
 
 ---
 
 ## 🔧 Requirements
 
--   Python 3.10+ (or a compatible environment)
--   Install Python deps:
+* Python 3.10+ (or a compatible environment)
+* Install Python deps:
 
 ```bash
 pip install -r requirements.txt
 ```
 
--   The following files must be present inside the `app/` directory:
+* The following files must be present inside the `app/` directory:
 
-    -   `products_index.faiss` (FAISS index)
-    -   `products_metadata.jsonl` (JSONL lines with product metadata)
-    -   `static/index.html` (simple front-end served at `/`)
+  * `products_index.faiss` (FAISS index)
+  * `products_metadata.jsonl` (JSONL lines with product metadata)
+  * `static/index.html` (simple front-end served at `/`)
 
--   A local LLM server that supports an OpenAI-compatible API (the app is configured to call Ollama at `http://localhost:11434/v1`). Adjust the `OpenAI(base_url=..., api_key=...)` settings in `app.py` if you use a different host or need an API key.
+---
+
+## 🤖 Ollama Setup (Required)
+
+AgriBot is configured to call Ollama at:
+
+* `http://localhost:11434/v1`
+
+### 1) Install Ollama
+
+✅ **Linux / macOS / Windows**
+Download and install from:
+
+* [https://ollama.com](https://ollama.com)
+
+After installation, confirm:
+
+```bash
+ollama --version
+```
+
+---
+
+### 2) Start Ollama Server
+
+Ollama usually runs automatically, but you can start it manually:
+
+```bash
+ollama serve
+```
+
+This starts:
+
+* `http://localhost:11434`
+
+---
+
+### 3) Pull the Required Models
+
+AgriBot needs **two models**:
+
+✅ **Embedding model** (for FAISS RAG search)
+
+```bash
+ollama pull ibm/granite-embedding:107m-multilingual-q8_0
+```
+
+✅ **Chat model** (for AI replies)
+
+```bash
+ollama pull gemma3:1b
+```
+
+You can verify installed models:
+
+```bash
+ollama list
+```
 
 ---
 
 ## ⚙️ How it works (implementation notes)
 
--   On startup the app loads the FAISS index and the JSONL metadata and initializes an embedding model (`ibm-granite/granite-embedding-107m-multilingual`) using `sentence-transformers`.
--   `/search`:
-    -   Accepts `{ "query": "..." }` and returns nearest products by embedding and FAISS similarity score.
--   `/chat`:
-    -   Accepts `{ "message": "..." }`. It runs `rag_search` to retrieve relevant products, builds an Arabic prompt that includes product descriptions and links, then sends the prompt + a system message to the LLM and returns the model’s reply.
+On startup the app:
 
-> Note: The chat prompt and system prompt are in Arabic; the RAG context includes `context` and `url` from the product metadata.
+* Loads the FAISS index and the JSONL product metadata
+* Uses **Ollama embeddings** to embed user queries
+* Searches FAISS using similarity
+* Builds an Arabic prompt including relevant product contexts
+* Sends the final prompt to Ollama chat model using OpenAI-compatible API
+* Logs everything into SQLite (`chat_logs.db`)
+
+### `/search`
+
+* Accepts:
+
+```json
+{ "query": "..." }
+```
+
+* Returns nearest products (id/url/context/score)
+
+### `/chat`
+
+* Accepts:
+
+```json
+{ "session_id": "...", "message": "..." }
+```
+
+* The frontend generates a new `session_id` every page reload.
+* The endpoint retrieves relevant products using RAG and sends context to the chat model.
+
+---
+
+## 🗃️ Logging (SQLite)
+
+All chat interactions are stored in:
+
+✅ `chat_logs.db`
+
+The app logs:
+
+* session_id
+* user_message
+* retrieved_products (before filtering)
+* filtered_products
+* final_prompt (sent to the model)
+* ai_reply
+* errors (if any)
+* timestamp
 
 ---
 
@@ -45,17 +149,19 @@ pip install -r requirements.txt
 Start the server with uvicorn from the repository root:
 
 ```bash
-# from project root or from the app/ dir
 uvicorn app.app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Open the browser: `http://localhost:8000/` (served `static/index.html`).
+Open the browser:
+
+* [http://localhost:8000/](http://localhost:8000/)
+  (serves `static/index.html`)
 
 ---
 
 ## 📡 API Usage Examples
 
-Search example (curl):
+### Search example (curl)
 
 ```bash
 curl -X POST "http://localhost:8000/search" \
@@ -63,31 +169,141 @@ curl -X POST "http://localhost:8000/search" \
   -d '{"query": "بحث عن محصول عضوي"}'
 ```
 
-Chat example (curl):
+### Chat example (curl)
+
+⚠️ Chat requires `session_id`:
 
 ```bash
 curl -X POST "http://localhost:8000/chat" \
   -H "Content-Type: application/json" \
-  -d '{"message": "أريد توصية بمحاصيل مناسبة للزراعة في تربة رطبة"}'
+  -d '{"session_id": "test-session-123", "message": "أريد توصية بمحاصيل مناسبة للزراعة في تربة رطبة"}'
 ```
 
-Responses are JSON objects, e.g. search returns `{"results": [{"id":..., "url":..., "context":..., "score":...}, ...]}` and chat returns `{"response": "..."}`.
+Responses are JSON objects:
+
+* Search returns:
+
+```json
+{
+  "results": [
+    {"id": "...", "url": "...", "context": "...", "score": 0.82}
+  ]
+}
+```
+
+* Chat returns:
+
+```json
+{
+  "response": "..."
+}
+```
 
 ---
 
 ## 🛠 Troubleshooting & Tips
 
--   If the app fails on startup complaining the FAISS index cannot be read, ensure `products_index.faiss` is in `app/` and was generated with FAISS compatible with the installed faiss package.
--   If embeddings are slow, confirm `sentence-transformers` can download the model or provide a local model cache.
--   If the LLM call fails, ensure your local LLM server (Ollama or compatible) is running at the configured URL and is reachable.
--   To change models or the base LLM URL, edit the `client = OpenAI(...)` line in `app.py`.
+### ✅ Ollama errors
+
+If the app fails to embed or chat:
+
+1. Ensure Ollama is running:
+
+```bash
+ollama serve
+```
+
+2. Ensure required models exist:
+
+```bash
+ollama list
+```
+
+3. Pull missing models:
+
+```bash
+ollama pull ibm/granite-embedding:107m-multilingual-q8_0
+ollama pull gemma3:1b
+```
+
+---
+
+### ✅ FAISS index errors
+
+If FAISS index can’t be read:
+
+* Ensure `products_index.faiss` exists in `app/`
+* Ensure FAISS version matches the index generation version
+
+---
+
+### ✅ DB logging missing
+
+If `chat_logs.db` is not created:
+
+* Ensure the app has write permission in its folder
+* Ensure `init_db()` runs in lifespan startup
+
+---
+
+### ✅ Change models
+
+To change embedding model:
+
+Edit:
+
+```python
+embedder = "ibm/granite-embedding:107m-multilingual-q8_0"
+```
+
+To change chat model:
+
+Edit:
+
+```python
+model="gemma3:1b"
+```
 
 ---
 
 ## 🔒 Security
 
--   The server is not production hardened. If deploying, secure CORS, enable sensible rate limiting, and protect the LLM endpoint credentials.
+This server is not production hardened. If deploying:
+
+* Restrict CORS origins (do not allow `*`)
+* Add rate limiting
+* Secure access to `/chat` if exposed publicly
+* Protect any external model keys (if using non-local LLM APIs)
 
 ---
 
-If you want, I can also add example Postman/HTTPie snippets, or a short section describing how to (re)build the FAISS index from source metadata — tell me and I’ll add it. 🚀
+## ✅ Quick Start Checklist
+
+1. Install requirements:
+
+```bash
+pip install -r requirements.txt
+```
+
+2. Install and run Ollama:
+
+```bash
+ollama serve
+```
+
+3. Pull models:
+
+```bash
+ollama pull ibm/granite-embedding:107m-multilingual-q8_0
+ollama pull gemma3:1b
+```
+
+4. Run FastAPI:
+
+```bash
+uvicorn app.app:app --reload
+```
+
+5. Open UI:
+
+* [http://localhost:8000/](http://localhost:8000/)
