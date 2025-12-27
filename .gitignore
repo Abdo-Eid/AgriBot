@@ -1,4 +1,5 @@
 docker-compose.yaml
 __pycache__/
 .env
+models/
 chat_logs.db
